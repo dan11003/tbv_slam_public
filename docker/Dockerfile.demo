@@ -1,0 +1,55 @@
+# TBV Radar SLAM (RA-L 2023) -- replication image.
+#
+# Mirrors the upstream tbv_slam/docker/Dockerfile (ros:noetic-perception + Ceres 2.1.0
+# + python deps), with pinned versions and capped parallelism, and additionally builds
+# the catkin workspace inside the image (upstream builds it at run time in a bind mount).
+#
+# Build (from the repo root):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/dan11003__tbv_slam_public:demo .
+#
+# Data: the authors' processed Oxford Radar RobotCar bag (13 GB, public Google Drive, no login):
+#   gdown 11Tvjbl9edo9dlJFm_PWezegivrx9xodd -O \
+#     $BAG_LOCATION/oxford-eval-sequences/2019-01-10-12-32-52-radar-oxford-10k/radar/2019-01-10-12-32-52-radar-oxford-10k.bag
+#
+# Run (headless; CFEAR-3 odometry -> TBV SLAM-8 -> KITTI-style evaluation, prints [demo] RESULT):
+#   docker run --rm --name osrr_tbv -e ROS_DOMAIN_ID=237 -e ROS_MASTER_URI=http://localhost:11537 \
+#     -v $BAG_LOCATION:/BAG_LOCATION osrr/dan11003__tbv_slam_public:demo
+FROM ros:noetic-perception
+
+ARG JOBS=3
+ENV DEBIAN_FRONTEND=noninteractive MAKEFLAGS=-j3
+
+RUN apt-get clean && apt-get update && \
+    apt-get install -y --no-install-recommends wget software-properties-common python3-catkin-tools \
+      libgoogle-glog-dev libgflags-dev libatlas-base-dev libeigen3-dev libsuitesparse-dev libfmt-dev \
+      psmisc ros-noetic-tf-conversions libboost-all-dev python3-pybind11 pybind11-dev libzip-dev \
+      python3-pip libspdlog-dev ros-noetic-rviz bc && \
+    rm -rf /var/lib/apt/lists/*
+
+# Ceres 2.1.0 (same version as upstream; built with -j3 instead of -j8).
+# ceres-solver.org/ceres-solver-2.1.0.tar.gz now returns 404 -> use the GitHub tag tarball.
+RUN wget -q -O ceres-solver-2.1.0.tar.gz https://github.com/ceres-solver/ceres-solver/archive/refs/tags/2.1.0.tar.gz && \
+    tar zxf ceres-solver-2.1.0.tar.gz && \
+    mkdir ceres-bin && cd ceres-bin && \
+    cmake ../ceres-solver-2.1.0 -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF && \
+    make -j${JOBS} && make install && cd / && rm -rf ceres-bin ceres-solver-2.1.0*
+
+# Python deps (upstream: numpy --upgrade, scikit-learn seaborn tqdm tabulate); pinned to py3.8-era versions.
+# matplotlib < 3.6 is required: place_recognition_radar/python/vis_loops.py uses fig.gca(projection="3d").
+RUN pip3 install --no-cache-dir "numpy==1.24.4" "scikit-learn==1.3.2" "seaborn==0.12.2" "pandas==2.0.3" \
+      "matplotlib==3.5.3" "scipy==1.10.1" tqdm tabulate
+
+RUN rm /bin/sh && ln -s /bin/bash /bin/sh
+
+# Workspace
+COPY . /root/tbv_ws/src/tbv_slam_public
+RUN rm -rf /root/tbv_ws/src/tbv_slam_public/docker/build_logs
+WORKDIR /root/tbv_ws
+RUN source /opt/ros/noetic/setup.bash && catkin init && \
+    catkin config --extend /opt/ros/noetic --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    catkin build -j${JOBS} --no-status --summarize
+
+ENV BAG_LOCATION=/BAG_LOCATION USER=root
+COPY docker/run_demo.sh /run_demo.sh
+RUN chmod +x /run_demo.sh && echo "source /root/tbv_ws/devel/setup.bash" >> /root/.bashrc
+CMD ["/run_demo.sh"]
